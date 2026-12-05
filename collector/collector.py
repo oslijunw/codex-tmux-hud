@@ -29,6 +29,10 @@ MAX_SESSIONS = 2000
 TTL = 48 * 3600
 MAX_DURATION = 24 * 3600
 STATE_KEY = "collector.state.v1"
+REQUEST_SPANS = frozenset({"receiving_stream", "stream_request", "codex.sampling",
+                           "sampling", "try_run_sampling_request", "run_sampling_request",
+                           "try_run_turn", "run_turn"})
+COMPLETION_SPANS = frozenset({"completed", "response.completed", "handle_responses"})
 ALLOWED = frozenset({
     "model", "slug", "gen_ai.request.model", "gen_ai.response.model",
     "conversation.id", "session.id", "session_id", "thread.id", "thread_id",
@@ -139,7 +143,7 @@ def _identifier(value):
 
 
 class Collector:
-    def __init__(self, store):
+    def __init__(self, store, checkpoint_interval=5):
         self.store = store
         self.lock = threading.RLock()
         saved = store.get(STATE_KEY, {}) or {}
@@ -152,6 +156,8 @@ class Collector:
         self.event_kinds = store.get("event_kinds", {}) or {}
         self.field_names = set(store.get("field_names", []) or [])
         self._counts = {}
+        self.checkpoint_interval = checkpoint_interval
+        self._last_checkpoint = float("-inf")
         self._prune()
 
     def _counter(self, name, n=1):
@@ -162,11 +168,17 @@ class Collector:
             self.store.count(name, count)
         self._counts.clear()
 
-    def _save(self):
+    def _save(self, force=False):
         self._flush_counters()
         self._prune()
-        self.store.set(STATE_KEY, {"spans": self.spans, "sessions": self.sessions,
-                                   "done": self.done})
+        now = time.monotonic()
+        if force or now - self._last_checkpoint >= self.checkpoint_interval:
+            # Numeric samples are committed immediately by Store.add. Only the
+            # small unfinished request graph needs a periodic recovery checkpoint.
+            # Sample primary keys already provide durable replay deduplication.
+            self.store.set(STATE_KEY, {"spans": self.spans, "sessions": self.sessions,
+                                       "done": {}})
+            self._last_checkpoint = now
         pending = sum(
             1 for key, span in self.spans.items()
             if self._is_completion(span) and key not in self.done)
@@ -181,6 +193,10 @@ class Collector:
         if self.store.get("collector.metrics_not_request_samples"):
             notes.append("指标直方图属于聚合数据，未将其冒充逐请求 TPS。")
         self.store.set("collector_notes", notes)
+
+    def flush(self, force=True):
+        with self.lock:
+            self._save(force=force)
 
     def _diagnostic(self, kind, raw_attrs):
         if isinstance(kind, str) and re.fullmatch(r"[A-Za-z0-9_.:/-]{1,100}", kind):
@@ -198,13 +214,15 @@ class Collector:
     def _prune(self):
         cutoff = time.time() - TTL
         self.spans = {k: v for k, v in self.spans.items()
-                      if isinstance(v, dict) and v.get("seen", 0) >= cutoff}
+                      if isinstance(v, dict) and v.get("seen", 0) >= cutoff
+                      and self._useful_span(v.get("name"), v.get("attrs", {}))}
         if len(self.spans) > MAX_SPANS:
             ordered = sorted(self.spans, key=lambda k: self.spans[k].get("seen", 0))
             for key in ordered[:len(self.spans) - MAX_SPANS]:
                 self.spans.pop(key, None)
         self.sessions = {k: v for k, v in self.sessions.items()
-                         if isinstance(v, dict) and v.get("seen", 0) >= cutoff}
+                         if isinstance(v, dict) and v.get("seen", 0) >= cutoff
+                         and v.get("source") in ("cli", "desktop")}
         if len(self.sessions) > MAX_SESSIONS:
             keys = sorted(self.sessions, key=lambda k: self.sessions[k].get("seen", 0))
             for key in keys[:len(self.sessions) - MAX_SESSIONS]:
@@ -216,7 +234,7 @@ class Collector:
     def _session_metadata(self, metadata, trace_id=""):
         sid = session_of(metadata)
         trace_id = _identifier(trace_id)
-        if sid and trace_id:
+        if sid and trace_id and source_of(metadata) != "unknown":
             # A session id is durable across CLI/desktop resumes. Source
             # enrichment must additionally match this exact OTel trace.
             key = trace_id + ":" + sid
@@ -296,12 +314,7 @@ class Collector:
                             self._counter("invalid_span_time")
                             continue
                         # Retain only spans useful for correlation/ancestors.
-                        useful = (name in {"completed", "response.completed", "handle_responses",
-                                           "receiving_stream", "stream_request", "codex.sampling",
-                                           "sampling", "try_run_sampling_request", "run_sampling_request",
-                                           "try_run_turn", "run_turn"} or
-                                  model_of(values) is not None or session_of(values) is not None)
-                        if not useful:
+                        if not self._useful_span(name, values):
                             continue
                         status = item.get("status", {}) or {}
                         code = status.get("code", 0)
@@ -334,8 +347,15 @@ class Collector:
             return 0
 
     @staticmethod
+    def _useful_span(name, values):
+        # A session/model attribute is inherited by unrelated tools and every
+        # stream event. Neither makes that span part of a TPS request boundary.
+        return name in REQUEST_SPANS or (name in COMPLETION_SPANS and
+                number(values.get("gen_ai.usage.output_tokens")) is not None)
+
+    @staticmethod
     def _is_completion(span):
-        return (span["name"] in {"completed", "response.completed", "handle_responses"}
+        return (span["name"] in COMPLETION_SPANS
                 and number(span["attrs"].get("gen_ai.usage.output_tokens")) is not None)
 
     def _ancestor_chain(self, span):
@@ -432,7 +452,7 @@ class Collector:
             if len(sampling) == 1:
                 resolved_keys.add(sampling[0]["trace"] + ":" + sampling[0]["span"])
             for ancestor in ancestors:
-                if ancestor["name"] == "try_run_sampling_request":
+                if ancestor["name"] in {"try_run_sampling_request", "run_sampling_request"}:
                     resolved_keys.add(ancestor["trace"] + ":" + ancestor["span"])
         for resolved_key in resolved_keys:
             self.spans.pop(resolved_key, None)

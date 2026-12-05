@@ -4,12 +4,16 @@
 Python 3.9+, standard library only. No API key, proxy, or request interception.
 """
 import argparse
+import errno
+import socket
 import gzip
 import io
 import json
 import os
+import queue
 import re
 import signal
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -50,12 +54,22 @@ def attributes(items):
     return result
 
 
+def open_url(url, timeout=3):
+    # Local telemetry must stay reachable regardless of the shell's proxy settings.
+    if urllib.parse.urlsplit(url).hostname in ("127.0.0.1", "localhost", "::1"):
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        return opener.open(url, timeout=timeout)
+    return urllib.request.urlopen(url, timeout=timeout)
+
+
 def read_url(url, timeout=3):
-    with urllib.request.urlopen(url, timeout=timeout) as response:
+    with open_url(url, timeout=timeout) as response:
         return json.load(response)
 
 
 def status_text(summary, model=None):
+    if summary.get("waiting_for_session"):
+        return "Codex TPS · 等待当前会话数据"
     rows = summary.get("models", [])
     if model:
         row = next((m for m in rows if m["model"] == model), None)
@@ -68,17 +82,99 @@ def status_text(summary, model=None):
     latest = row.get("latest") or {}
     age = max(0, int(time.time() - latest.get("ended_at", time.time())))
     age_text = ("%ds前" % age) if age < 60 else (("%dm前" % (age // 60)) if age < 3600 else ("%dh前" % (age // 3600)))
-    return "%s · 最近 %s t/s (%s) · 1h %s · 24h %s · 全部 %s" % (row["model"], number(latest.get("tps")), age_text, number(row["hour"]["avg"]), number(row["day"]["avg"]), number(row["all"]["avg"]))
+    return "%s · 最近 %s t/s (%s) · 1h %s" % (row["model"], number(latest.get("tps")), age_text, number(row["hour"]["avg"]))
 
 
 class LocalServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
+    request_queue_size = 64
 
     def __init__(self, address, store, collector):
         super().__init__(address, Handler)
         self.store, self.collector = store, collector
-        self.collector_lock = threading.RLock()
+        self.pending = queue.Queue(maxsize=32)
+        self.pending_lock = threading.Lock()
+        self.pending_bytes = 0
+        self.max_pending_bytes = 32 * 1024 * 1024
+        self.closing = False
+        self.worker = threading.Thread(target=self._consume, name="tps-ingestion", daemon=True)
+        self.worker.start()
+
+    def submit(self, kind, data, view, size):
+        with self.pending_lock:
+            if self.closing or self.pending_bytes + size > self.max_pending_bytes:
+                return False
+            try:
+                self.pending.put_nowait((kind, data, view, size, time.time()))
+            except queue.Full:
+                return False
+            self.pending_bytes += size
+            return True
+
+    def _consume(self):
+        while True:
+            try:
+                job = self.pending.get(timeout=1)
+            except queue.Empty:
+                if hasattr(self.collector, "flush"):
+                    try:
+                        self.collector.flush(force=False)
+                    except Exception as exc:
+                        self.store.set("last_error", type(exc).__name__)
+                        self.store.count("receiver_errors")
+                continue
+            try:
+                if job is None:
+                    return
+                kind, data, view, size, received_at = job
+                if view:
+                    self.track_view(data, view)
+                self.store.set("last_event_at", received_at)
+                self.store.count("otlp_batches")
+                getattr(self.collector, "ingest_" + kind)(data)
+            except (ValueError, TypeError, KeyError, AttributeError, IndexError):
+                self.store.count("invalid_batches")
+            except Exception as exc:
+                self.store.set("last_error", type(exc).__name__)
+                self.store.count("receiver_errors")
+            finally:
+                if job is not None:
+                    with self.pending_lock:
+                        self.pending_bytes -= job[3]
+                self.pending.task_done()
+
+    def server_close(self):
+        with self.pending_lock:
+            self.closing = True
+        super().server_close()
+        self.pending.join()
+        self.pending.put(None)
+        self.worker.join()
+        if hasattr(self.collector, "flush"):
+            self.collector.flush()
+
+    def track_view(self, data, view):
+        """Track the model for an explicitly instrumented CLI/tmux pane."""
+        candidates = []
+        for group_key in ("resourceLogs", "resourceSpans"):
+            for group in data.get(group_key, []):
+                resource = group.setdefault("resource", {}).setdefault("attributes", [])
+                resource.append({"key": "monitor.source", "value": {"stringValue": "cli"}})
+                base = attributes(resource)
+                for scope_key, item_key in (("scopeLogs", "logRecords"), ("scopeSpans", "spans")):
+                    for scope in group.get(scope_key, []):
+                        for item in scope.get(item_key, []):
+                            attrs = dict(base, **attributes(item.get("attributes", [])))
+                            model = attrs.get("gen_ai.response.model") or attrs.get("slug") or attrs.get("model") or attrs.get("gen_ai.request.model")
+                            if model:
+                                stamp = float(item.get("timeUnixNano") or item.get("endTimeUnixNano") or 0)
+                                candidates.append((stamp, str(model)))
+        if candidates:
+            previous = self.store.get("view:" + view, {})
+            stamp, model = max(candidates)
+            if stamp >= previous.get("stamp", 0):
+                self.store.set("view:" + view, {"model": model, "stamp": stamp})
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -118,8 +214,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
         for key, val in (extra or {}).items():
             self.send_header(key, val)
-        self.end_headers()
         try:
+            self.end_headers()
             self.wfile.write(value)
         except (BrokenPipeError, ConnectionResetError):
             pass
@@ -139,13 +235,9 @@ class Handler(BaseHTTPRequestHandler):
             elif parsed.path in ("/api/health", "/api/diagnostics"):
                 self.reply(200, self.server.store.health())
             elif parsed.path == "/api/status":
-                model = get("model")
-                if not model and get("view"):
-                    model = (self.server.store.get("view:" + get("view"), {}) or {}).get("model")
-                    if not model:
-                        return self.reply(200, "Codex TPS · 等待当前窗格数据", "text/plain; charset=utf-8")
-                model = model or self.server.store.get("pinned_model")
-                self.reply(200, status_text(self.server.store.summary(source, basis), model), "text/plain; charset=utf-8")
+                summary = self.server.store.status_summary(get("model"), get("view"), source, basis, session_id=get("session_id"))
+                text = "Codex TPS · 等待当前窗格数据" if summary.get("waiting_for_view") else status_text(summary)
+                self.reply(200, text, "text/plain; charset=utf-8")
             elif parsed.path == "/api/export":
                 self.reply(200, "\ufeff" + self.server.store.export_csv(get("model"), source, basis, get("window", "all")), "text/csv; charset=utf-8", {"Content-Disposition": 'attachment; filename="codex-tps.csv"'})
             elif parsed.path in ("/", "/index.html"):
@@ -205,12 +297,9 @@ class Handler(BaseHTTPRequestHandler):
             if view:
                 if not re.fullmatch(r"[A-Za-z0-9_%:.\-]{1,100}", view):
                     raise ValueError("Invalid view")
-                self.track_view(data, view)
-            self.server.store.set("last_event_at", time.time())
-            self.server.store.count("otlp_batches")
-            method = getattr(self.server.collector, "ingest_" + parsed.path.rsplit("/", 1)[-1])
-            with self.server.collector_lock:
-                method(data)
+            if not self.server.submit(parsed.path.rsplit("/", 1)[-1], data, view, len(payload)):
+                return self.reply(503, {"error": "Telemetry queue full; retry later"},
+                                  extra={"Retry-After": "1"})
             # OTLP export responses are empty messages on success, in the same encoding.
             if mime in ("application/x-protobuf", "application/protobuf"):
                 self.reply(200, b"", "application/x-protobuf")
@@ -224,27 +313,6 @@ class Handler(BaseHTTPRequestHandler):
             self.server.store.count("receiver_errors")
             self.reply(500, {"error": "Receiver error; inspect /api/diagnostics"})
 
-    def track_view(self, data, view):
-        """Track the model for an explicitly instrumented CLI/tmux pane."""
-        candidates = []
-        for group_key in ("resourceLogs", "resourceSpans"):
-            for group in data.get(group_key, []):
-                resource = group.setdefault("resource", {}).setdefault("attributes", [])
-                resource.append({"key": "monitor.source", "value": {"stringValue": "cli"}})
-                base = attributes(resource)
-                for scope_key, item_key in (("scopeLogs", "logRecords"), ("scopeSpans", "spans")):
-                    for scope in group.get(scope_key, []):
-                        for item in scope.get(item_key, []):
-                            attrs = dict(base, **attributes(item.get("attributes", [])))
-                            model = attrs.get("gen_ai.response.model") or attrs.get("slug") or attrs.get("model") or attrs.get("gen_ai.request.model")
-                            if model:
-                                stamp = float(item.get("timeUnixNano") or item.get("endTimeUnixNano") or 0)
-                                candidates.append((stamp, str(model)))
-        if candidates:
-            previous = self.server.store.get("view:" + view, {})
-            stamp, model = max(candidates)
-            if stamp >= previous.get("stamp", 0):
-                self.server.store.set("view:" + view, {"model": model, "stamp": stamp})
 
 
 def serve(args):
@@ -278,6 +346,10 @@ def main():
         p.add_argument("--model")
         p.add_argument("--view")
         p.add_argument("--basis", choices=("response", "decode", "estimated"), default="response")
+        if command == "status":
+            p.add_argument("--session", dest="session_id", help="Only use samples from this Codex session")
+            p.add_argument("--local", action="store_true", help="Read recent TPS directly from local SQLite")
+            p.add_argument("--data-dir", default=str(DEFAULT_DATA))
     p = sub.add_parser("run", help="Launch Codex and track its model in the current tmux pane")
     p.add_argument("args", nargs=argparse.REMAINDER)
     p = sub.add_parser("import-otlp", help="Import a saved OTLP JSON batch (not a conversation transcript)")
@@ -308,17 +380,37 @@ def main():
             return subprocess.call(["codex"] + opts + cli_args)
         except FileNotFoundError:
             raise SystemExit("codex executable not found in PATH. Install/open Codex CLI first.")
+    if args.command == "status" and args.local:
+        path = Path(args.data_dir).expanduser() / "tps.sqlite3"
+        if not path.is_file():
+            print("Codex TPS · 服务未启动")
+            return 1
+        try:
+            summary = Store.read_status(path, args.model, args.view, basis=args.basis, session_id=args.session_id)
+            print("Codex TPS · 等待当前窗格数据" if summary.get("waiting_for_view") else status_text(summary))
+            return 0
+        except sqlite3.OperationalError as exc:
+            if "locked" in str(exc).lower() or "busy" in str(exc).lower():
+                print("Codex TPS · 查询超时")
+                return 2
+            print("Codex TPS · 查询失败")
+            return 3
+        except (sqlite3.Error, OSError, ValueError, TypeError):
+            print("Codex TPS · 查询失败")
+            return 3
     url = (args.url or installed_url()).rstrip("/")
     try:
         if args.command == "doctor":
             print(json.dumps(read_url(url + "/api/diagnostics"), ensure_ascii=False, indent=2))
         elif args.command == "status":
             params = {"basis": args.basis}
+            if args.session_id is not None:
+                params["session_id"] = args.session_id
             if args.model:
                 params["model"] = args.model
             if args.view:
                 params["view"] = args.view
-            with urllib.request.urlopen(url + "/api/status?" + urllib.parse.urlencode(params), timeout=2) as response:
+            with open_url(url + "/api/status?" + urllib.parse.urlencode(params), timeout=2) as response:
                 print(response.read().decode("utf-8"))
         else:
             summary = read_url(url + "/api/summary?basis=" + args.basis)
@@ -337,11 +429,18 @@ def main():
                     number = "—" if bucket["avg"] is None else "%.1f t/s" % bucket["avg"]
                     print("--%s %s · %d 次" % (label, number, bucket["count"]))
             print("---\n诊断 | href=" + url + "/#diagnostics")
-    except (OSError, ValueError, urllib.error.URLError):
-        print("Codex TPS · 服务未启动")
-        if args.command == "swiftbar":
-            print("---\n请运行安装包中的 Install.command")
-        return 1
+    except (OSError, ValueError, urllib.error.URLError) as exc:
+        reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+        if isinstance(reason, (TimeoutError, socket.timeout)):
+            print("Codex TPS · 查询超时")
+            return 2
+        if isinstance(reason, OSError) and reason.errno == errno.ECONNREFUSED:
+            print("Codex TPS · 服务未启动")
+            if args.command == "swiftbar":
+                print("---\n请运行安装包中的 Install.command")
+            return 1
+        print("Codex TPS · 查询失败")
+        return 3
     return 0
 
 

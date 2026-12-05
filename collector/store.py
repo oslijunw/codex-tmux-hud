@@ -36,6 +36,7 @@ class Store:
             evidence TEXT NOT NULL, trace_id TEXT NOT NULL DEFAULT '', PRIMARY KEY (id,basis)
           );
           CREATE INDEX IF NOT EXISTS by_model_time ON samples(model,ended_at);
+          CREATE INDEX IF NOT EXISTS by_session_model_time ON samples(session_id,model,ended_at);
           CREATE INDEX IF NOT EXISTS by_basis_source_time ON samples(basis,source,ended_at);
           CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
           CREATE TABLE IF NOT EXISTS counters (key TEXT PRIMARY KEY, value INTEGER NOT NULL);
@@ -55,8 +56,9 @@ class Store:
             self.db.execute("INSERT INTO counters VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=value+excluded.value", (key, amount))
 
     def set(self, key, value):
+        encoded = json.dumps(value, ensure_ascii=False)
         with self.lock, self.db:
-            self.db.execute("INSERT INTO state VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, json.dumps(value, ensure_ascii=False)))
+            self.db.execute("INSERT INTO state VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, encoded))
 
     def get(self, key, default=None):
         with self.lock:
@@ -144,6 +146,55 @@ class Store:
                     has_completion_logs=self.get("collector.has_completion_logs", False),
                     has_traces=self.get("collector.has_traces", False),
                     last_error=self.get("last_error"), rollout=self.get("rollout_status", {}))
+
+    def status_summary(self, model=None, view=None, source="all", basis="response", now=None, session_id=None):
+        """Read one model from a WAL snapshot without taking the ingestion lock."""
+        return self.read_status(self.db_path, model, view, source, basis, now, session_id)
+
+    @staticmethod
+    def read_status(path, model=None, view=None, source="all", basis="response", now=None, session_id=None):
+        """Read recent TPS directly, without depending on the HTTP receiver."""
+        now = time.time() if now is None else now
+        where, args = Store.filters(source, basis)
+        if session_id is not None:
+            where += " AND session_id=?"
+            args.append(session_id)
+        db = sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True, timeout=0.2)
+        db.row_factory = sqlite3.Row
+        try:
+            db.execute("BEGIN")
+            def state(key):
+                row = db.execute("SELECT value FROM state WHERE key=?", (key,)).fetchone()
+                return json.loads(row[0]) if row else None
+            if not model and view and session_id is None:
+                model = (state("view:" + view) or {}).get("model")
+                if not model:
+                    return {"models": [], "waiting_for_view": True}
+            if session_id is None:
+                model = model or state("pinned_model")
+            if not model:
+                row = db.execute("SELECT model FROM samples WHERE " + where +
+                                 " AND ended_at<=? ORDER BY ended_at DESC LIMIT 1", args + [now]).fetchone()
+                if row is None:
+                    if session_id is not None:
+                        return {"models": [], "waiting_for_session": True}
+                    row = db.execute("SELECT model FROM samples ORDER BY model COLLATE NOCASE LIMIT 1").fetchone()
+                model = row[0] if row else None
+            if not model or db.execute("SELECT 1 FROM samples WHERE model=? LIMIT 1", (model,)).fetchone() is None:
+                return {"models": [], "waiting_for_session": True} if session_id is not None else {"models": []}
+            clause = where + " AND model=? AND ended_at<=?"
+            values = args + [model, now]
+            latest = db.execute("SELECT * FROM samples WHERE " + clause +
+                                " ORDER BY ended_at DESC LIMIT 1", values).fetchone()
+            if latest is None and session_id is not None:
+                return {"models": [], "waiting_for_session": True}
+            hour = db.execute("SELECT AVG(tps),COUNT(*) FROM samples WHERE " + clause +
+                              " AND ended_at>=?", values + [now - 3600]).fetchone()
+            row = dict(model=model, latest=dict(latest) if latest else None,
+                       hour={"avg": hour[0], "count": hour[1]})
+            return {"models": [row]}
+        finally:
+            db.close()
 
     def summary(self, source="all", basis="response", now=None):
         now = time.time() if now is None else now
